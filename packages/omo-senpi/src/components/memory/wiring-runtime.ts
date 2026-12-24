@@ -164,6 +164,7 @@ export function createMemoryRuntimeWiring(
     const wiring = createMemoryFactsWiring({
       identity: identity.identity,
       identityPaths: identity.identityPaths,
+      residentJournal: journalWiringFor(identity).residentJournal,
       factsEnabled: () => {
         const settings = resolveMemorySettings(options.loadConfig({ cwd: options.cwd() }).config.memory)
         const override = settings.agents[identity.identity]?.facts

@@ -9,6 +9,7 @@ import type { TranscriptJournal } from "@oh-my-opencode/memory-core"
 export const JOURNAL_IDLE_EVICTION_MS = 10 * 60 * 1000
 
 export interface JournalResidency {
+  residentJournal(sessionId: string): TranscriptJournal | undefined
   journalFor(sessionId: string): TranscriptJournal
   release(sessionId: string): void
 }
@@ -34,6 +35,7 @@ export function createJournalResidency(
   }
 
   return {
+    residentJournal: (sessionId) => resident.get(sessionId)?.journal,
     journalFor(sessionId) {
       const at = now()
       const cached = resident.get(sessionId)

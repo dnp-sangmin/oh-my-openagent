@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { mkdtemp, mkdir, readdir } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -104,7 +104,8 @@ describe("facts wiring settle enqueue", () => {
     const reads = spyOn(resilient, "readFile")
     try {
       expect((await facts.onSettled(SESSION)).enqueued).toBe(true)
-      expect((await facts.onSettled(SESSION)).enqueued).toBe(false)
+      await journal.append([entry("user", "grown")])
+      expect(await facts.onSettled(SESSION)).toMatchObject({ enqueued: true, entry: { entries: [entry("user", "grown")] } })
       expect(reads.mock.calls.filter(([path]) => path === journal.transcriptPath)).toHaveLength(1)
     } finally {
       reads.mockRestore()
@@ -133,6 +134,28 @@ describe("facts wiring settle enqueue", () => {
       lead: entry("assistant", "proposal"),
     })
     expect(await delta(true)).toEqual(fresh)
+  })
+
+  test("#given a resident journal #when another process rebuilds a longer transcript #then facts publish what a cold read publishes", async () => {
+    async function afterRebuild(resident: boolean) {
+      const paths = await fixture()
+      const { facts, journals } = runtimeFor(paths)
+      const journal = journals.journalFor(SESSION)
+      await journal.append([entry("user", "first")])
+      expect((await facts.enqueueSettled(SESSION)).enqueued).toBe(true)
+      const rebuilt = [entry("user", "other"), entry("assistant", "third")]
+      await rm(journal.transcriptPath)
+      await writeFile(journal.transcriptPath, rebuilt.map((row) => `${JSON.stringify(row)}\n`).join(""))
+      if (!resident) journals.release(SESSION)
+      const result = await facts.enqueueSettled(SESSION)
+      if (!result.enqueued) throw new Error("expected the rebuilt rows")
+      const { range, entries, lead } = result.entry
+      return { range, entries, lead }
+    }
+
+    const cold = await afterRebuild(false)
+    expect(cold.entries).toEqual([entry("user", "other"), entry("assistant", "third")])
+    expect(await afterRebuild(true)).toEqual(cold)
   })
 
   test("#given a released session #when facts settle late #then its journal stays nonresident", async () => {

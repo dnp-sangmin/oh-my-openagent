@@ -32,6 +32,7 @@ export interface MemoryJournalWiringOptions {
 
 export interface MemoryJournalWiring {
   register(pi: SenpiExtensionAPI): void
+  residentJournal(sessionId: string): TranscriptJournal | undefined
   journalFor(sessionId: string): TranscriptJournal
   /** Drops the session's cached transcript once the session ends; its journal on disk is kept. */
   release(sessionId: string): void
@@ -90,6 +91,7 @@ export function createMemoryJournalWiring(options: MemoryJournalWiringOptions): 
 
   return {
     journalFor,
+    residentJournal: residency.residentJournal,
     release: residency.release,
     reconcileSession,
     register(pi) {

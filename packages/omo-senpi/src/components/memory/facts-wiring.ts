@@ -30,6 +30,7 @@ export interface MemoryFactsWiringOptions {
   readonly factsEnabled: () => boolean
   readonly debounceSettles?: () => number
   readonly extractor?: FactsExtractorPort
+  readonly residentJournal?: (sessionId: string) => TranscriptJournal | undefined
   readonly createJournal?: (journalDir: string) => TranscriptJournal
   readonly now?: () => Date
   readonly logger?: ComponentLogger
@@ -75,7 +76,8 @@ export function createMemoryFactsWiring(options: MemoryFactsWiringOptions): Memo
     async enqueueSettled(conversationId: string, signal?: AbortSignal): Promise<FactsEnqueueResult> {
       if (isAborted(signal) || !options.factsEnabled()) return DISABLED
       try {
-        const journal = createJournal(join(options.identityPaths.transcripts, conversationId))
+        const journal =
+          options.residentJournal?.(conversationId) ?? createJournal(join(options.identityPaths.transcripts, conversationId))
         const entries = await journal.readEntries()
         if (isAborted(signal) || entries.length === 0) return DISABLED
         return await queue.enqueue({
