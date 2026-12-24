@@ -9,7 +9,7 @@ import type { MemoryIdentityPaths } from "../identity"
 import { isCanonicalEntry, type TranscriptEntry } from "../journal"
 import { leadOf } from "./queue-lead"
 import { migrateParkedEntries } from "./parked"
-import { scanQueueEntries, type ScannedQueueEntry } from "./queue-scan"
+import { retainedEndpoints, scanQueueEntries, type ScannedQueueEntry } from "./queue-scan"
 import { createLockRecord, factsQueueLockPath, withLock } from "../locks"
 import {
   FACTS_QUEUE_VERSION,
@@ -46,10 +46,14 @@ export interface FactsQueueOptions {
   readonly now?: () => Date
 }
 
+const REMEMBERED_CONVERSATIONS = 16
+
 export class FactsQueue {
   private readonly layout: FactsQueueLayout
   private readonly lockPath: string
   private readonly now: () => Date
+  /** Most recently enqueued last. The queue outlives its conversations and never learns that one ended. */
+  private readonly endpoints = new Map<string, ReadonlyMap<string, string>>()
 
   constructor(options: FactsQueueOptions) {
     this.layout = factsQueuePaths(options.identityPaths)
@@ -208,11 +212,18 @@ export class FactsQueue {
     ]
     // Parked files count too: a file published before its cursor advanced and then parked is the only record
     // of that endpoint, and ignoring it would move the anchor backward and extract the range twice.
-    for (const dir of [this.layout.queueDir, this.layout.parkedDir]) {
-      for (const retained of await scanQueueEntries(dir, conversationId)) {
-        if (retained.conversationId === conversationId) candidates.push(retained.range.end_message_id)
-      }
+    const retained = await retainedEndpoints(
+      [this.layout.queueDir, this.layout.parkedDir],
+      conversationId,
+      this.endpoints.get(conversationId),
+    )
+    this.endpoints.delete(conversationId)
+    if (retained.remembered.size > 0) this.endpoints.set(conversationId, retained.remembered)
+    for (const oldest of this.endpoints.keys()) {
+      if (this.endpoints.size <= REMEMBERED_CONVERSATIONS) break
+      this.endpoints.delete(oldest)
     }
+    for (const endpoint of retained.endpoints) candidates.push(endpoint)
 
     let anchor = -1
     for (const candidate of candidates) {
