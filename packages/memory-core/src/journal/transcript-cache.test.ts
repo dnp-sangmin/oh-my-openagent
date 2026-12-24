@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -66,5 +66,61 @@ describe("TranscriptJournal cache residency (code-yeongyu/senpi#8168)", () => {
     expect(transcriptReads()).toBe(readsBefore + 1)
     expect(result).toEqual({ appended: 1, skipped: 12 })
     expect((await store.readEntries()).slice(0, 12)).toEqual(rows)
+  })
+})
+
+describe("TranscriptJournal cache and a replaced transcript", () => {
+  const lines = (rows: readonly unknown[]) => rows.map((row) => `${JSON.stringify(row)}\n`).join("")
+
+  test.each(["a new file", "the same file, rewritten in place"])(
+    "#given cached rows #when %s holds a longer transcript whose first row has the old length #then the new rows are read",
+    async (how) => {
+      // given
+      const { store } = journal()
+      await store.reconcile(userTurns(1))
+      const [cached] = await store.readEntries()
+      if (cached === undefined) throw new Error("expected one cached row")
+      const first = { ...cached, text: "TURN 0", source_message_id: "x0", source_line_id: cached.source_line_id.replace("m0", "x0") }
+      const second = { ...first, source_message_id: "x1", source_line_id: first.source_line_id.replace("x0", "x1") }
+      expect(lines([first])).toHaveLength(lines([cached]).length)
+
+      // when
+      if (how === "a new file") rmSync(store.transcriptPath)
+      writeFileSync(store.transcriptPath, lines([first, second]))
+
+      // then
+      expect(await store.readEntries()).toEqual([first, second])
+    },
+  )
+
+  test("#given a file handle that returns fewer bytes than asked #when rows were appended by another process #then no row is missed", async () => {
+    // given
+    const { store } = journal()
+    await store.reconcile(userTurns(1))
+    const [cached] = await store.readEntries()
+    if (cached === undefined) throw new Error("expected one cached row")
+    const row = (id: string) => ({ ...cached, source_message_id: id, source_line_id: cached.source_line_id.replace("m0", id) })
+    writeFileSync(store.transcriptPath, lines([row("m1"), row("m2")]), { flag: "a" })
+    const open = resilient.open
+    const chunk = lines([row("m1")]).length
+    const openSpy = spyOn(resilient, "open").mockImplementation(async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args)
+      const read = handle.read.bind(handle) as (buffer: Buffer, offset: number, length: number, position: number) => Promise<{ bytesRead: number; buffer: Buffer }>
+      Object.defineProperty(handle, "read", {
+        configurable: true,
+        value: (buffer: Buffer, offset: number, length: number, position: number) => read(buffer, offset, Math.min(length, chunk), position),
+      })
+      return handle
+    })
+
+    // when
+    try {
+      const rows = await store.readEntries()
+
+      // then
+      expect(rows.map((entry) => entry.source_message_id)).toEqual(["m0", "m1", "m2"])
+    } finally {
+      openSpy.mockRestore()
+    }
   })
 })

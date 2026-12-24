@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer"
+import type { Stats } from "node:fs"
 import { open, readFile, stat, type FileHandle } from "../fs/resilient"
 import { fsErrorCode } from "../fs/retry"
 
@@ -32,6 +33,22 @@ function parseTranscriptRows(raw: string): TranscriptEntry[] {
     })
 }
 
+// Rows end with their ids, so these bytes tell one last row from another.
+const PREFIX_END_BYTES = 256
+
+interface Tail {
+  readonly byteOffset: number
+  readonly mtimeMs: number
+  readonly file: string
+  /** The bytes right before `byteOffset`: growth is an append only if they are still there. */
+  readonly prefixEnd: Buffer
+  readonly entries: TranscriptEntry[]
+}
+
+function fileId(stats: Pick<Stats, "dev" | "ino">): string {
+  return `${stats.dev}:${stats.ino}`
+}
+
 /**
  * The parsed rows of one transcript.jsonl, kept so steady-state settles (the mass-wake hot path,
  * omo#14351) pay no read. Every row of the session is held, so the owner decides how long a cache
@@ -39,7 +56,7 @@ function parseTranscriptRows(raw: string): TranscriptEntry[] {
  * from disk.
  */
 export class TranscriptTailCache {
-  private tail?: { readonly byteOffset: number; readonly mtimeMs: number; readonly entries: TranscriptEntry[] }
+  private tail?: Tail
 
   constructor(private readonly transcriptPath: string) {}
 
@@ -48,32 +65,38 @@ export class TranscriptTailCache {
   }
 
   async record(entries: TranscriptEntry[]): Promise<void> {
-    const appended = await stat(this.transcriptPath)
-    this.tail = { byteOffset: appended.size, mtimeMs: appended.mtimeMs, entries }
+    const stats = await stat(this.transcriptPath)
+    const prefixEnd = await this.readRange(Math.max(0, stats.size - PREFIX_END_BYTES), stats.size)
+    this.tail =
+      prefixEnd === undefined
+        ? undefined
+        : { byteOffset: stats.size, mtimeMs: stats.mtimeMs, file: fileId(stats), prefixEnd, entries }
   }
 
   async read(): Promise<TranscriptEntry[]> {
     let size: number
     let mtimeMs: number
+    let file: string
     try {
       const stats = await stat(this.transcriptPath)
       size = stats.size
       mtimeMs = stats.mtimeMs
+      file = fileId(stats)
     } catch (error) {
       if (fsErrorCode(error) !== "ENOENT") throw error
       this.tail = undefined
       return []
     }
-    // Growth reads the appended tail alone; a shrink (prune, rewrite, foreign writer) falls back
+    // Growth reads the appended tail alone; a shrink or another file (prune, rewrite, foreign writer) falls back
     // to the full load. Same size is only "unchanged" with the same mtime: a prune that regrows to
-    // the old size is a new file.
-    const cached = this.tail
+    // the old size is a new file, and one that regrows past it does not hold the cached rows' last bytes.
+    const cached = this.tail?.file === file ? this.tail : undefined
     if (cached !== undefined && size === cached.byteOffset && mtimeMs === cached.mtimeMs) return cached.entries
     if (cached !== undefined && size > cached.byteOffset) {
-      const tail = await this.readAppended(size, cached.byteOffset)
-      if (tail !== undefined) {
-        const entries = [...cached.entries, ...tail]
-        this.tail = { byteOffset: size, mtimeMs, entries }
+      const appended = await this.readAppended(size, cached)
+      if (appended !== undefined) {
+        const entries = [...cached.entries, ...appended.rows]
+        this.tail = { byteOffset: size, mtimeMs, file, prefixEnd: appended.prefixEnd, entries }
         return entries
       }
     }
@@ -86,18 +109,38 @@ export class TranscriptTailCache {
       return []
     }
     const entries = parseTranscriptRows(raw)
-    this.tail = { byteOffset: size, mtimeMs, entries }
+    // One character more than needed: the cut may split a surrogate pair.
+    const prefixEnd = Buffer.from(raw.slice(-PREFIX_END_BYTES - 1), "utf8").subarray(-PREFIX_END_BYTES)
+    this.tail = { byteOffset: size, mtimeMs, file, prefixEnd, entries }
     return entries
   }
 
-  private async readAppended(size: number, byteOffset: number): Promise<readonly TranscriptEntry[] | undefined> {
+  private async readAppended(
+    size: number,
+    { byteOffset, prefixEnd }: Tail,
+  ): Promise<{ readonly rows: readonly TranscriptEntry[]; readonly prefixEnd: Buffer } | undefined> {
+    const bytes = await this.readRange(byteOffset - prefixEnd.length, size)
+    if (bytes === undefined || !bytes.subarray(0, prefixEnd.length).equals(prefixEnd)) return undefined
+    try {
+      const rows = parseTranscriptRows(bytes.subarray(prefixEnd.length).toString("utf8"))
+      return { rows, prefixEnd: Buffer.from(bytes.subarray(-PREFIX_END_BYTES)) }
+    } catch {
+      return undefined
+    }
+  }
+
+  private async readRange(start: number, end: number): Promise<Buffer | undefined> {
     let handle: FileHandle | undefined
     try {
       handle = await open(this.transcriptPath, "r")
-      const length = size - byteOffset
-      const buffer = Buffer.alloc(length)
-      const { bytesRead } = await handle.read(buffer, 0, length, byteOffset)
-      return parseTranscriptRows(buffer.subarray(0, bytesRead).toString("utf8"))
+      const buffer = Buffer.alloc(end - start)
+      let filled = 0
+      while (filled < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, start + filled)
+        if (bytesRead === 0) return undefined
+        filled += bytesRead
+      }
+      return buffer
     } catch {
       return undefined
     } finally {
