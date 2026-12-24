@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test, type Mock } from "bun:test"
-import { chmod, mkdtemp, mkdir, readdir, readFile, writeFile } from "node:fs/promises"
+import { chmod, mkdtemp, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 
@@ -201,6 +201,39 @@ test("#given an entry published before its cursor advanced and then parked #when
   expect(next.enqueued).toBe(true)
   if (!next.enqueued) throw new Error("expected a new tail")
   expect(next.entry.range).toMatchObject({ start_line: 1, start_message_id: "m2", end_message_id: "m2" })
+})
+
+test("#given a parked file without a cursor #when enqueue runs twice #then it reads the file once", async () => {
+  const { layout, queue } = await fixture()
+  const path = join(layout.parkedDir, basename(layout.entryPath("same", "m1", NOW)))
+  await mkdir(layout.parkedDir)
+  await writeFile(path, JSON.stringify(queued("same")))
+  const request = { identity: "agent", sessionId: "same", conversationId: "same", entries: [message("m1")] }
+
+  expect((await queue.enqueue(request)).enqueued).toBe(false)
+  const next = await queue.enqueue({ ...request, entries: [...request.entries, message("m2")] })
+
+  expect(next).toMatchObject({ enqueued: true, entry: { range: { start_line: 1, start_message_id: "m2" } } })
+  expect(entryReads()).toEqual([path])
+})
+
+test("#given publication before cursor advance #when parking follows #then cold and warm anchors agree", async () => {
+  const request = { identity: "agent", sessionId: "same", conversationId: "same", entries: [message("m1")] }
+  async function publishTail(warm: boolean) {
+    const { layout, queue } = await fixture()
+    const path = layout.entryPath("same", "m1", NOW)
+    await writeFile(path, JSON.stringify(queued("same")))
+    if (warm) expect((await queue.enqueue(request)).enqueued).toBe(false)
+    await mkdir(layout.parkedDir)
+    await rename(path, join(layout.parkedDir, basename(path)))
+    const result = await queue.enqueue({ ...request, entries: [...request.entries, message("m2")] })
+    expect(entryReads().filter((file) => file.startsWith(layout.queueDir))).toHaveLength(1)
+    return result
+  }
+
+  const cold = await publishTail(false)
+  expect(cold).toMatchObject({ enqueued: true, entry: { entries: [message("m2")], lead: message("m1") } })
+  expect(await publishTail(true)).toEqual(cold)
 })
 
 // chmod 000 does not deny reads on Windows or to root, so the permission-denied path is POSIX non-root only.

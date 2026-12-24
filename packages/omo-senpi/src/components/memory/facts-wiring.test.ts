@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { mkdtemp, mkdir, readdir } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -9,8 +9,12 @@ import {
   type MemoryIdentityPaths,
   type TranscriptEntry,
 } from "@oh-my-opencode/memory-core"
+import * as resilient from "@oh-my-opencode/memory-core/fs"
 
+import { createMemoryIdentityContext } from "./context"
 import { createMemoryFactsWiring } from "./facts-wiring"
+import { loadedMemoryConfig, memorySettings } from "./memory.test-support"
+import { createMemoryRuntimeWiring } from "./wiring-runtime"
 import { realpathSync } from "node:fs"
 import { rmEfaultTolerant } from "./teardown.test-support"
 import { remainingTestTime, useTestTimeout } from "../../../../../test-support/test-deadline"
@@ -69,7 +73,78 @@ function wiringFor(paths: MemoryIdentityPaths, enabled: boolean) {
   })
 }
 
+function runtimeFor(paths: MemoryIdentityPaths) {
+  const identity = createMemoryIdentityContext({
+    identity: IDENTITY,
+    identityPaths: paths,
+    binding: { identity: IDENTITY, repoPathHash: "hash", boundAt: 1 },
+  })
+  const runtime = createMemoryRuntimeWiring(
+    {
+      sessions: new Map(),
+      loadConfig: () => loadedMemoryConfig(memorySettings()),
+      cwd: () => paths.transcripts,
+      env: {},
+      createFactsExtractor: () => ({
+        launchPending: async () => ({ status: "empty" }),
+        reconcilePending: async () => ({ status: "empty" }),
+      }),
+    },
+    {},
+  )
+  return { facts: runtime.factsWiringFor(identity), journals: runtime.journalWiringFor(identity) }
+}
+
 describe("facts wiring settle enqueue", () => {
+  test("#given a resident journal #when facts settle twice #then the transcript is read in full once", async () => {
+    const paths = await fixture()
+    await seedJournal(paths, 1)
+    const { facts, journals } = runtimeFor(paths)
+    const journal = journals.journalFor(SESSION)
+    const reads = spyOn(resilient, "readFile")
+    try {
+      expect((await facts.onSettled(SESSION)).enqueued).toBe(true)
+      expect((await facts.onSettled(SESSION)).enqueued).toBe(false)
+      expect(reads.mock.calls.filter(([path]) => path === journal.transcriptPath)).toHaveLength(1)
+    } finally {
+      reads.mockRestore()
+    }
+  })
+
+  test("#given a growing transcript #when resident or fresh #then facts publish the same range, entries and lead", async () => {
+    async function delta(resident: boolean) {
+      const paths = await fixture()
+      const { facts, journals } = runtimeFor(paths)
+      const journal = journals.journalFor(SESSION)
+      await journal.append([entry("assistant", "proposal")])
+      if (!resident) journals.release(SESSION)
+      expect((await facts.enqueueSettled(SESSION)).enqueued).toBe(true)
+      await journal.append([entry("user", "reply"), entry("assistant", "answer")])
+      const result = await facts.enqueueSettled(SESSION)
+      if (!result.enqueued) throw new Error("expected the reply delta")
+      const { range, entries, lead } = result.entry
+      return { range, entries, lead }
+    }
+
+    const fresh = await delta(false)
+    expect(fresh).toEqual({
+      range: { start_message_id: "reply", end_message_id: "answer", start_line: 1, end_snapshot_line: 3 },
+      entries: [entry("user", "reply"), entry("assistant", "answer")],
+      lead: entry("assistant", "proposal"),
+    })
+    expect(await delta(true)).toEqual(fresh)
+  })
+
+  test("#given a released session #when facts settle late #then its journal stays nonresident", async () => {
+    const paths = await fixture()
+    const { facts, journals } = runtimeFor(paths)
+    await journals.journalFor(SESSION).append([entry("user", "late")])
+    journals.release(SESSION)
+
+    expect((await facts.enqueueSettled(SESSION)).enqueued).toBe(true)
+    expect(journals.residentJournal(SESSION)).toBeUndefined()
+  })
+
   test("#given debounce four #when four settles complete #then exactly one all-pending extractor launch fires", async () => {
     useTestTimeout(30_000)
     // given
