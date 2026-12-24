@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 
 import * as resilient from "../fs/resilient"
+import { landsIn } from "../fs/spy-scope.test-support"
 import { buildIdentityPaths } from "../identity"
 import type { TranscriptEntry } from "../journal"
 import { removeTree } from "../../../../test-support/remove-tree"
@@ -22,7 +23,7 @@ beforeEach(() => {
 function entryReads(): string[] {
   return (readSpy?.mock.calls ?? [])
     .map((call) => String(call[0]))
-    .filter((path) => /-[a-f0-9]{12}-[a-f0-9]{8}\.json$/.test(path))
+    .filter((path) => /-[a-f0-9]{12}-[a-f0-9]{8}\.json$/.test(path) && roots.some((root) => landsIn(root, path)))
 }
 
 const roots: string[] = []
@@ -234,6 +235,40 @@ test("#given publication before cursor advance #when parking follows #then cold 
   const cold = await publishTail(false)
   expect(cold).toMatchObject({ enqueued: true, entry: { entries: [message("m2")], lead: message("m1") } })
   expect(await publishTail(true)).toEqual(cold)
+})
+
+test("#given a remembered parked file #when its bytes are damaged #then a warm queue publishes what a cold queue publishes", async () => {
+  const request = { identity: "agent", sessionId: "same", conversationId: "same", entries: [message("m1")] }
+  async function publishAfterDamage(warm: boolean) {
+    const { layout, queue } = await fixture()
+    const path = join(layout.parkedDir, basename(layout.entryPath("same", "m1", NOW)))
+    await mkdir(layout.parkedDir)
+    await writeFile(path, JSON.stringify(queued("same")))
+    if (warm) expect((await queue.enqueue(request)).enqueued).toBe(false)
+    await writeFile(path, "{")
+    return queue.enqueue({ ...request, entries: [...request.entries, message("m2")] })
+  }
+
+  const cold = await publishAfterDamage(false)
+  expect(cold).toMatchObject({ enqueued: true, entry: { entries: [message("m1"), message("m2")] } })
+  expect(await publishAfterDamage(true)).toEqual(cold)
+})
+
+test("#given a queue that served many other conversations since #when the first one enqueues again #then its file is no longer remembered", async () => {
+  const { layout, queue } = await fixture()
+  await mkdir(layout.parkedDir)
+  const conversations = Array.from({ length: 40 }, (_, index) => `conversation-${index}`)
+  const parkedPath = (id: string) => join(layout.parkedDir, basename(layout.entryPath(id, "m1", NOW)))
+  const enqueue = (id: string) => queue.enqueue({ identity: "agent", sessionId: id, conversationId: id, entries: [message("m1")] })
+  for (const id of conversations) {
+    await writeFile(parkedPath(id), JSON.stringify(queued(id)))
+    expect((await enqueue(id)).enqueued).toBe(false)
+  }
+  const first = conversations[0] ?? ""
+
+  expect((await enqueue(first)).enqueued).toBe(false)
+
+  expect(entryReads().filter((path) => path === parkedPath(first))).toHaveLength(2)
 })
 
 // chmod 000 does not deny reads on Windows or to root, so the permission-denied path is POSIX non-root only.
