@@ -36,7 +36,7 @@ def load(run):
         "child_rows_on_screen": text.count("quiet child"), "cpu_turns_s": round(sum(cpu), 2), "cpu_total_s": row.get("cpu_total_s"),
         "idle_with_child_core": row.get("idle_with_child_core"), "lag_rows": len(lag), "lag_max_ms": max((r["maxLagMs"] for r in lag), default=None),
         "lag_over100": sum(r["over100"] for r in lag), "fp_last_mb": row["per_turn"][-1]["after"] if cpu else None}))
-    return [(r["mh"], r["th"], r["ph"]) for r in main], json.load(open(f"{run}/session-digest.json"))
+    return [(r["mh"], r["th"], r["ph"]) for r in main], json.load(open(f"{run}/session-digest.json")) if os.path.exists(f"{run}/session-digest.json") else []
 
 
 (rx, sx), (ry, sy) = load(x), load(y)

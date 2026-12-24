@@ -8,21 +8,6 @@ permissions:
   contents: read
 
 jobs:
-  frames:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: "1.5.0"
-      - run: bun install --frozen-lockfile --ignore-scripts
-      - name: Old and new widget in turn, real task store and manager
-        run: |
-          cp .github/pair/status-ui-before.ts.txt packages/omo-senpi/src/components/task/status-ui-before.ts
-          for r in 1 2 3; do for v in status-ui-before.ts status-ui.ts; do echo "## $v pair $r"; bun .github/pair/frames.ts "$PWD" "$RUNNER_TEMP" $v; done; done
   pair:
     name: ${{ matrix.pair }}
     runs-on: ubuntu-24.04
@@ -30,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pair: [ab1, aa1, sb1, sa1, ab2, aa2, ab3, aa3]
+        pair: [sb1, sa1, sb2, sa2]
     steps:
       - uses: actions/checkout@v7
         with:

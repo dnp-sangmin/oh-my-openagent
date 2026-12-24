@@ -209,6 +209,11 @@ def identity(pid):
     return subprocess.run(["ps", "-o", "lstart=,command=", "-p", str(pid)], capture_output=True, text=True, errors="replace").stdout.strip()
 
 
+ESCAPES = re.compile(rb"\x1b(\[[0-9;?<>=]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[_P][^\x1b]*\x1b\\|.)")
+# A reopened session shows its running child again, and that row repaints every 90 ms for as long as the child runs.
+CHILD_ROW = re.compile(rb"[^\r\n]*quiet child[^\r\n]*[\r\n]*")
+
+
 class Session:
     def __init__(self, extra=()):
         self.pid, self.fd = pty.fork()
@@ -241,7 +246,7 @@ class Session:
     def quiet(self, limit=120):
         end, last = time.time() + limit, -1
         while time.time() < end:
-            n = len(self.seen)
+            n = len(CHILD_ROW.sub(b"", ESCAPES.sub(b"", bytes(self.seen))))
             if n > 500 and n - last < 400 and last >= 0:
                 return
             last = n
@@ -469,7 +474,7 @@ finally:
     time.sleep(0.5)
     row["left_over"] = [c[:90] for p, _, c in table() if p not in mine and home + "/" in c]
     if s is not None:
-        text = re.sub(rb"\x1b(\[[0-9;?<>=]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[_P][^\x1b]*\x1b\\|.)", b"", bytes(s.seen)).decode("utf-8", "replace")
+        text = ESCAPES.sub(b"", bytes(s.seen)).decode("utf-8", "replace")
         open(out + "/tty.txt", "w").write(text)
         row["tty_error_marks"] = sorted(set(m.group(0) for m in ERROR_MARKS.finditer(text)))
     shutil.rmtree(home, ignore_errors=True)
