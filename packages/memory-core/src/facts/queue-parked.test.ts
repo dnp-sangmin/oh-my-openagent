@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, spyOn, test, type Mock } from "bun:test"
-import { chmod, mkdtemp, mkdir, readdir, readFile, writeFile } from "node:fs/promises"
+import { chmod, mkdtemp, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 
 import * as resilient from "../fs/resilient"
+import { landsIn } from "../fs/spy-scope.test-support"
 import { buildIdentityPaths } from "../identity"
 import type { TranscriptEntry } from "../journal"
 import { removeTree } from "../../../../test-support/remove-tree"
@@ -13,16 +14,45 @@ import { parseFailuresFile, renderFailuresFile, type FactsFailureRecord } from "
 import { selectLaunchable } from "./failures-selection"
 import { factsQueuePaths, type FactsQueueEntry } from "./schema"
 
-// Entry reads are counted at the fs boundary with a spy installed per test and restored after it;
-// a module mock would replace ../fs/resilient for every test file sharing the process.
+// Entry reads are counted at the fs boundary, by path and through opened handles, with spies installed per
+// test and restored after it; a module mock would replace ../fs/resilient for every test file sharing the process.
 let readSpy: Mock<typeof resilient.readFile> | undefined
+let openSpy: Mock<typeof resilient.open> | undefined
+const handleReads: string[] = []
+const statFailures = new Set<string>()
 beforeEach(() => {
   readSpy = spyOn(resilient, "readFile")
+  const open = resilient.open
+  openSpy = spyOn(resilient, "open").mockImplementation(async (...args: Parameters<typeof open>) => {
+    const handle = await open(...args)
+    const path = String(args[0])
+    const read = handle.readFile
+    Object.defineProperty(handle, "readFile", {
+      configurable: true,
+      value: (...readArgs: Parameters<typeof read>) => {
+        handleReads.push(path)
+        return read.apply(handle, readArgs)
+      },
+    })
+    if (statFailures.has(path)) {
+      Object.defineProperty(handle, "stat", {
+        configurable: true,
+        value: async () => {
+          throw new Error("synthetic stat failure")
+        },
+      })
+    }
+    return handle
+  })
 })
+function clearReads(): void {
+  readSpy?.mockClear()
+  handleReads.length = 0
+}
 function entryReads(): string[] {
-  return (readSpy?.mock.calls ?? [])
-    .map((call) => String(call[0]))
-    .filter((path) => /-[a-f0-9]{12}-[a-f0-9]{8}\.json$/.test(path))
+  return [...(readSpy?.mock.calls ?? []).map((call) => String(call[0])), ...handleReads].filter(
+    (path) => /-[a-f0-9]{12}-[a-f0-9]{8}\.json$/.test(path) && roots.some((root) => landsIn(root, path)),
+  )
 }
 
 const roots: string[] = []
@@ -30,6 +60,10 @@ const NOW = new Date("2026-10-23T00:00:00.000Z")
 afterEach(async () => {
   readSpy?.mockRestore()
   readSpy = undefined
+  openSpy?.mockRestore()
+  openSpy = undefined
+  handleReads.length = 0
+  statFailures.clear()
   await Promise.all(roots.splice(0).map((root) => removeTree(root)))
 })
 
@@ -91,7 +125,7 @@ test("#given 10000 parked-but-hot files and one live file #when enqueue and laun
   await writeFile(layout.failuresPath, renderFailuresFile(records, NOW.toISOString()))
   await writeFile(layout.entryPath("live", "m1", NOW), JSON.stringify(queued("live")))
 
-  readSpy?.mockClear()
+  clearReads()
   await queue.enqueue({
     identity: "agent",
     sessionId: "live",
@@ -203,6 +237,124 @@ test("#given an entry published before its cursor advanced and then parked #when
   expect(next.entry.range).toMatchObject({ start_line: 1, start_message_id: "m2", end_message_id: "m2" })
 })
 
+test("#given a parked file without a cursor #when enqueue runs twice #then it reads the file once", async () => {
+  const { layout, queue } = await fixture()
+  const path = join(layout.parkedDir, basename(layout.entryPath("same", "m1", NOW)))
+  await mkdir(layout.parkedDir)
+  await writeFile(path, JSON.stringify(queued("same")))
+  const request = { identity: "agent", sessionId: "same", conversationId: "same", entries: [message("m1")] }
+
+  expect((await queue.enqueue(request)).enqueued).toBe(false)
+  const next = await queue.enqueue({ ...request, entries: [...request.entries, message("m2")] })
+
+  expect(next).toMatchObject({ enqueued: true, entry: { range: { start_line: 1, start_message_id: "m2" } } })
+  expect(entryReads()).toEqual([path])
+})
+
+test("#given publication before cursor advance #when parking follows #then cold and warm anchors agree", async () => {
+  const request = { identity: "agent", sessionId: "same", conversationId: "same", entries: [message("m1")] }
+  async function publishTail(warm: boolean) {
+    const { layout, queue } = await fixture()
+    const path = layout.entryPath("same", "m1", NOW)
+    await writeFile(path, JSON.stringify(queued("same")))
+    if (warm) expect((await queue.enqueue(request)).enqueued).toBe(false)
+    await mkdir(layout.parkedDir)
+    await rename(path, join(layout.parkedDir, basename(path)))
+    const result = await queue.enqueue({ ...request, entries: [...request.entries, message("m2")] })
+    expect(entryReads().filter((file) => file.startsWith(layout.queueDir))).toHaveLength(1)
+    return result
+  }
+
+  const cold = await publishTail(false)
+  expect(cold).toMatchObject({ enqueued: true, entry: { entries: [message("m2")], lead: message("m1") } })
+  expect(await publishTail(true)).toEqual(cold)
+})
+
+test("#given a remembered parked file #when its bytes are damaged #then a warm queue publishes what a cold queue publishes", async () => {
+  const request = { identity: "agent", sessionId: "same", conversationId: "same", entries: [message("m1")] }
+  async function publishAfterDamage(warm: boolean) {
+    const { layout, queue } = await fixture()
+    const path = join(layout.parkedDir, basename(layout.entryPath("same", "m1", NOW)))
+    await mkdir(layout.parkedDir)
+    await writeFile(path, JSON.stringify(queued("same")))
+    if (warm) expect((await queue.enqueue(request)).enqueued).toBe(false)
+    await writeFile(path, "{")
+    return queue.enqueue({ ...request, entries: [...request.entries, message("m2")] })
+  }
+
+  const cold = await publishAfterDamage(false)
+  expect(cold).toMatchObject({ enqueued: true, entry: { entries: [message("m1"), message("m2")] } })
+  expect(await publishAfterDamage(true)).toEqual(cold)
+})
+
+test("#given a queue that served many other conversations since #when the first one enqueues again #then its file is no longer remembered", async () => {
+  const { layout, queue } = await fixture()
+  await mkdir(layout.parkedDir)
+  const conversations = Array.from({ length: 40 }, (_, index) => `conversation-${index}`)
+  const parkedPath = (id: string) => join(layout.parkedDir, basename(layout.entryPath(id, "m1", NOW)))
+  const enqueue = (id: string) => queue.enqueue({ identity: "agent", sessionId: id, conversationId: id, entries: [message("m1")] })
+  for (const id of conversations) {
+    await writeFile(parkedPath(id), JSON.stringify(queued(id)))
+    expect((await enqueue(id)).enqueued).toBe(false)
+  }
+  const first = conversations[0] ?? ""
+
+  expect((await enqueue(first)).enqueued).toBe(false)
+
+  expect(entryReads().filter((path) => path === parkedPath(first))).toHaveLength(2)
+})
+
+test("#given a parked file whose metadata cannot be read #when enqueue needs its endpoint #then the file itself still counts", async () => {
+  const { layout, queue } = await fixture()
+  const path = join(layout.parkedDir, basename(layout.entryPath("same", "m1", NOW)))
+  await mkdir(layout.parkedDir)
+  await writeFile(path, JSON.stringify(queued("same")))
+  statFailures.add(path)
+  const request = { identity: "agent", sessionId: "same", conversationId: "same" }
+
+  const next = await queue.enqueue({ ...request, entries: [message("m1"), message("m2")] })
+
+  expect(next).toMatchObject({ enqueued: true, entry: { entries: [message("m2")] } })
+  expect(entryReads()).toEqual([path])
+})
+
+test("#given a queued and a parked file with one name and different ends #when the conversation grows #then the later end counts", async () => {
+  const { layout, queue } = await fixture()
+  const hot = layout.entryPath("same", "m2", NOW)
+  await mkdir(layout.parkedDir)
+  await writeFile(hot, JSON.stringify(queued("same", "m2")))
+  await writeFile(join(layout.parkedDir, basename(hot)), JSON.stringify(queued("same", "m1")))
+  const request = { identity: "agent", sessionId: "same", conversationId: "same" }
+
+  const next = await queue.enqueue({ ...request, entries: [message("m1"), message("m2"), message("m3")] })
+
+  expect(next).toMatchObject({ enqueued: true, entry: { entries: [message("m3")] } })
+})
+
+// chmod 000 does not deny reads on Windows or to root, so the permission-denied path is POSIX non-root only.
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "#given a remembered file that can no longer be read #when the conversation grows #then a warm queue publishes what a cold queue publishes",
+  async () => {
+    const request = { identity: "agent", sessionId: "same", conversationId: "same", entries: [message("m1")] }
+    async function publishAfterDenial(warm: boolean) {
+      const { layout, queue } = await fixture()
+      const path = layout.entryPath("same", "m1", NOW)
+      await writeFile(path, JSON.stringify(queued("same")))
+      if (warm) expect((await queue.enqueue(request)).enqueued).toBe(false)
+      await chmod(path, 0o000)
+      try {
+        return await queue.enqueue({ ...request, entries: [...request.entries, message("m2")] })
+      } finally {
+        await chmod(path, 0o600)
+      }
+    }
+
+    const cold = await publishAfterDenial(false)
+    expect(cold).toMatchObject({ enqueued: true, entry: { entries: [message("m1"), message("m2")] } })
+    expect(await publishAfterDenial(true)).toEqual(cold)
+  },
+)
+
 // chmod 000 does not deny reads on Windows or to root, so the permission-denied path is POSIX non-root only.
 test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
   "#given parked/ cannot be listed #when the anchor needs it #then enqueue fails instead of moving the anchor backward",
@@ -233,7 +385,7 @@ test("#given retained files for many healthy conversations #when enqueue and a s
     await writeFile(layout.entryPath(conversation, "m1", NOW), JSON.stringify(queued(conversation)))
   }
   await writeFile(layout.entryPath("same", "m1", NOW), JSON.stringify(queued("same")))
-  readSpy?.mockClear()
+  clearReads()
   const next = await queue.enqueue({
     identity: "agent",
     sessionId: "same",
@@ -243,7 +395,7 @@ test("#given retained files for many healthy conversations #when enqueue and a s
   expect(next.enqueued).toBe(true)
   expect(entryReads()).toEqual([layout.entryPath("same", "m1", NOW)])
   const pending = (await queue.listPending()).filter((entry) => entry.conversationId === "same")
-  readSpy?.mockClear()
+  clearReads()
   const first = await queue.claim([...pending, ...pending], "first")
   expect(first).toHaveLength(2)
   expect(entryReads()).toHaveLength(2)
@@ -284,7 +436,7 @@ test("#given a post-ledger park rename fails #when a later queue operation runs 
   expect(parseFailuresFile(ledger).entries).toMatchObject([{ state: "parked", streak: 1, lastFailureId: "park" }])
   expect(await readFile(path, "utf8")).toBe(before)
 
-  readSpy?.mockClear()
+  clearReads()
   expect((await queue.listPending()).map((entry) => entry.conversationId).sort()).toEqual(["live"])
   expect(entryReads()).toEqual([layout.entryPath("live", "m1", NOW)])
   expect(await readFile(coldPath, "utf8")).toBe(before)
@@ -306,7 +458,7 @@ test.each(["payload_entry_oversize", "secret_like_content", "child_exit"] as con
         reason,
       })
     }
-    readSpy?.mockClear()
+    clearReads()
     expect(await queue.listPending()).toEqual([])
     expect((readSpy?.mock.calls ?? []).filter((call) => String(call[0]) === layout.failuresPath)).toHaveLength(0)
     expect(await readFile(join(layout.parkedDir, basename(path)), "utf8")).toBe(before)
