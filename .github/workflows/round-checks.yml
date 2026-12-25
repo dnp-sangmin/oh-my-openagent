@@ -1,0 +1,132 @@
+name: Round checks
+
+on:
+  push:
+    branches: ["ci-test/round-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [types, lint, ratchet, knip, bundles]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Type checks
+        if: matrix.check == 'types'
+        run: |
+          bun check --no-script --all -p packages/omo-senpi/tsconfig.json
+          bun run typecheck
+
+      - name: Lint
+        if: matrix.check == 'lint'
+        run: bun run lint
+
+      - name: Lint ratchet
+        if: matrix.check == 'ratchet'
+        run: bun run lint:ratchet
+
+      - name: Dead-code check
+        if: matrix.check == 'knip'
+        run: bun run knip:check
+
+      - name: Committed bundles are current
+        if: matrix.check == 'bundles'
+        run: |
+          node packages/omo-senpi/plugin/scripts/build-extension.mjs --check
+          node packages/omo-senpi/plugin/scripts/build-install.mjs --check
+          bun run bundle-inputs:check
+          bun test --timeout 30000 packages/omo-senpi/src/bundle-size.test.ts
+          bun test ./.agents/skills/senpi-qa/scripts/resolve-evidence-dir.test.mjs
+
+  suite:
+    name: ${{ matrix.suite }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [senpi-one, senpi-two, memory-core, task-1, task-2, account]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Build the LSP daemon for memory-core
+        if: matrix.suite == 'memory-core'
+        run: bun run build:lsp-daemon
+
+      - name: Remove stale self-package test copies
+        run: bun run script/remove-stale-self-package-tests.ts
+
+      - name: Run Senpi compatibility tests
+        if: startsWith(matrix.suite, 'senpi-')
+        shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set -euo pipefail
+          mkdir -p .omo
+          cp .github/ci-test-timings.json .omo/ci-shard-record.json
+          bash .github/scripts/ci-senpi-posix.sh "${SUITE#senpi-}"
+
+      - name: Run memory-core tests in a PID namespace
+        if: matrix.suite == 'memory-core'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if procs="$(unshare -Upf --mount-proc --map-current-user -- sh -c 'ls /proc | grep -c "^[0-9]"' 2>/dev/null)"; then
+            run=(unshare -Upf --mount-proc --map-current-user -- env CI=1 bun test --timeout 20000 packages/memory-core)
+          elif procs="$(sudo -n unshare -pf --mount-proc -- sh -c 'ls /proc | grep -c "^[0-9]"')"; then
+            run=(sudo -n unshare -pf --mount-proc -- runuser -u "$(id -un)" -- env CI=1 HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" PATH="$PATH" bun test --timeout 20000 packages/memory-core)
+          else
+            echo "::error::cannot create a PID namespace"
+            exit 1
+          fi
+          echo "PID namespace ready ($procs processes visible)"
+          "${run[@]}"
+
+      - name: Run senpi-task tests
+        if: startsWith(matrix.suite, 'task-')
+        shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: bun test --timeout 20000 packages/senpi-task --shard="${SUITE#task-}/2"
+
+      - name: Run account-core and omo-native tests
+        if: matrix.suite == 'account'
+        run: bun test --timeout 20000 packages/account-core packages/omo-native
