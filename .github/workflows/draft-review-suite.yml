@@ -1,0 +1,103 @@
+name: Draft review suite
+
+on:
+  push:
+    branches: ["ci-test/draft-review-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    name: ${{ matrix.suite }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [root-first, root-second, root-quarantine, opencode, memory-core, lsp, codex, senpi-one, senpi-two, generated, bundle, static]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.5.0"
+      - name: Install dependencies
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          case "$SUITE" in
+            senpi-*|generated|bundle|static|eq|codex) bun install --frozen-lockfile --ignore-scripts ;;
+            *) bun install --frozen-lockfile ;;
+          esac
+      - name: Run
+        shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
+          SENPI_EQ_HARNESS_SHA: 9bc2e9f5ce0122ffedaa1d502e2e6c30020af97f
+        run: |
+          set -uo pipefail
+          mkdir -p .omo "$RUNNER_TEMP/eq-out"
+          cp .github/ci-test-timings.json .omo/ci-shard-record.json || true
+          status=0
+          step() { echo "::group::$*"; "$@"; local code=$?; echo "::endgroup::"; echo "STEP_EXIT $code $*"; [ $code = 0 ] || status=1; }
+          case "$SUITE" in
+            generated) step bun script/regenerate-generated.ts; git diff --stat; step git diff --exit-code --quiet; exit $status ;;
+            static)
+              step bun run typecheck; step bun run lint; step bun run lint:ratchet; step bun run knip:check
+              step bun script/check-codex-plugin-lock.ts; exit $status ;;
+            bundle)
+              step bun run build:senpi-plugin
+              step node packages/omo-senpi/plugin/scripts/build-extension.mjs --check
+              step node packages/omo-senpi/plugin/scripts/build-install.mjs --check
+              step bun run bundle-inputs:check; exit $status ;;
+            parity)
+              git fetch -q https://github.com/code-yeongyu/oh-my-openagent.git dev:refs/remotes/upstream/dev
+              export SDK_PARITY_BASE=upstream/dev
+              step bun test --timeout 20000 script/sdk-parity script/remote-import-guard.test.ts
+              step bun script/sdk-parity/gate-cli.ts --base upstream/dev; exit $status ;;
+            eq)
+              set -e
+              bun run build:senpi-plugin
+              cargo build --release -p senpi-desktop-engine --locked
+              git init -q "$RUNNER_TEMP/senpi-eq"
+              git -C "$RUNNER_TEMP/senpi-eq" fetch -q --depth 1 https://github.com/code-yeongyu/senpi.git "$SENPI_EQ_HARNESS_SHA"
+              git -C "$RUNNER_TEMP/senpi-eq" -c advice.detachedHead=false checkout -q FETCH_HEAD
+              npm install --prefix "$RUNNER_TEMP/eq-lsp" --no-save --no-audit --no-fund typescript-language-server@5.3.0 typescript@5.9.3
+              npm --prefix packages/omo-codex/plugin ci --ignore-scripts --no-audit --no-fund
+              set +e
+              eq() { node packages/omo-senpi/scripts/qa/fused-equivalence-e2e.mjs "$@" --placement fused --senpi-repo "$RUNNER_TEMP/senpi-eq" --lsp-dir "$RUNNER_TEMP/eq-lsp/node_modules/.bin"; }
+              step eq --compare --evidence-dir "$RUNNER_TEMP/eq-compare"
+              if [[ "$GITHUB_REF_NAME" == *-never* ]]; then
+                step eq --record --repeat 2 --evidence-dir "$RUNNER_TEMP/eq-record"
+                cp -R packages/omo-senpi/scripts/qa/fused-equivalence-golden/linux-x64 "$RUNNER_TEMP/eq-out/"
+                git diff --stat
+              fi
+              exit $status ;;
+          esac
+          step bun run script/remove-stale-self-package-tests.ts
+          case "$SUITE" in
+            senpi-*) step bash .github/scripts/ci-senpi-posix.sh "${SUITE#senpi-}" ;;
+            root-*) step bash .github/scripts/ci-root-shard-2.sh "${SUITE#root-}" ;;
+            opencode) step bun test --timeout 20000 packages/omo-opencode ;;
+            memory-core) step bun run build:lsp-daemon
+              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+              step unshare -Upf --mount-proc --map-current-user -- env CI=1 bun test --timeout 20000 packages/memory-core ;;
+            lsp)
+              step npm --prefix packages/lsp-daemon test
+              step bun run build:lsp-tools-mcp; step npm --prefix packages/lsp-tools-mcp test
+              step bun test --timeout 20000 packages/lsp-core ;;
+            codex) step bun run test:codex ;;
+          esac
+          exit $status
+      - uses: actions/upload-artifact@v7
+        if: always() && matrix.suite == 'eq'
+        with:
+          name: eq-linux-x64
+          path: ${{ runner.temp }}/eq-out
+          if-no-files-found: ignore
